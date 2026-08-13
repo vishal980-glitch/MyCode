@@ -1,0 +1,618 @@
+import numpy as np
+import maya.api.OpenMaya as om
+import maya.cmds as cmds
+
+
+class HierarchicalJointSphereKabschUI:
+
+    def __init__(self):
+        self.stored_data = {}  # Keyed by joint name
+        self.mesh = ""
+        self.joints = []
+        self.window_name = "HierarchicalJointSphereKabschWindow"
+        self.create_ui()
+
+    def create_ui(self):
+        if cmds.window(self.window_name, exists=True):
+            cmds.deleteUI(self.window_name)
+
+        self.window = cmds.window(
+            self.window_name,
+            title="Hierarchical Joint Relocator (jointOrient)",
+            widthHeight=(410, 560),
+            sizeable=False,
+        )
+
+        cmds.columnLayout(
+            adjustableColumn=True, rowSpacing=8, columnOffset=["both", 10]
+        )
+
+        # -------------------------------------------------------------
+        # Section 1: Setup Inputs
+        # -------------------------------------------------------------
+        cmds.text(
+            label="1. Setup Joints, Mesh & Spheres",
+            font="boldLabelFont",
+            align="center",
+        )
+
+        # Multi-Joint Input
+        cmds.rowLayout(numberOfColumns=2, adjustableColumn=1)
+        self.lbl_joints_count = cmds.text(
+            label="Target Joints Loaded: 0", align="left"
+        )
+        cmds.button(
+            label="Load Selected Joints",
+            command=self.load_joints,
+            backgroundColor=[0.25, 0.25, 0.35],
+        )
+        cmds.setParent("..")
+
+        # Target Mesh Input
+        cmds.rowLayout(numberOfColumns=3, adjustableColumn=2)
+        cmds.text(label="Target Mesh: ")
+        self.txt_mesh = cmds.textField(text="")
+        cmds.button(label="Load Selected", command=self.load_mesh)
+        cmds.setParent("..")
+
+        # Sphere Creation
+        cmds.button(
+            label="Create / Reset Spheres for ALL Loaded Joints",
+            height=30,
+            backgroundColor=[0.3, 0.35, 0.45],
+            command=self.create_bounding_spheres,
+        )
+
+        cmds.separator(height=10, style="single")
+
+        # -------------------------------------------------------------
+        # Section 2: Calculate & Reposition
+        # -------------------------------------------------------------
+        cmds.text(
+            label="2. Calculate & Batch Reposition",
+            font="boldLabelFont",
+            align="center",
+        )
+
+        cmds.button(
+            label="1. Detect Vertices & Store Reference (All Joints)",
+            height=35,
+            backgroundColor=[0.2, 0.4, 0.5],
+            command=self.btn_calculate,
+        )
+
+        cmds.button(
+            label="2. Reposition Joints (Pos + jointOrient)",
+            height=35,
+            backgroundColor=[0.3, 0.5, 0.3],
+            command=self.btn_reposition,
+        )
+
+        cmds.separator(height=10, style="single")
+
+        # -------------------------------------------------------------
+        # Section 3: Revert & Cleanup Utilities
+        # -------------------------------------------------------------
+        cmds.text(
+            label="3. Utilities & Cleanup", font="boldLabelFont", align="center"
+        )
+
+        cmds.button(
+            label="Revert / Undo ALL Joints & Spheres",
+            height=30,
+            backgroundColor=[0.55, 0.3, 0.3],
+            command=self.btn_revert,
+        )
+
+        cmds.rowLayout(numberOfColumns=2, adjustableColumn=1)
+        cmds.button(
+            label="Delete Loaded Joints' Spheres",
+            command=self.delete_loaded_spheres,
+            backgroundColor=[0.4, 0.3, 0.3],
+        )
+        cmds.button(
+            label="Delete ALL Spheres",
+            command=self.delete_all_spheres,
+            backgroundColor=[0.5, 0.25, 0.25],
+        )
+        cmds.setParent("..")
+
+        # Status Label
+        self.lbl_status = cmds.text(
+            label="Status: Waiting for input...", align="left"
+        )
+
+        cmds.showWindow(self.window)
+
+    def load_joints(self, *args):
+        sel = cmds.ls(selection=True, type="joint")
+        if not sel:
+            sel = [
+                obj
+                for obj in cmds.ls(selection=True)
+                if cmds.nodeType(obj) == "joint"
+            ]
+
+        if sel:
+            self.joints = sel
+            cmds.text(
+                self.lbl_joints_count,
+                edit=True,
+                label="Target Joints Loaded: {}".format(len(self.joints)),
+            )
+            cmds.inViewMessage(
+                amg="Loaded {} joints!".format(len(self.joints)),
+                pos="topCenter",
+                fade=True,
+            )
+        else:
+            cmds.warning("Please select one or more Joints in the scene.")
+
+    def load_mesh(self, *args):
+        sel = cmds.ls(selection=True, transforms=True)
+        if sel:
+            self.mesh = sel[0]
+            cmds.textField(self.txt_mesh, edit=True, text=self.mesh)
+        else:
+            cmds.warning("Please select a target Mesh transform.")
+
+    def get_sphere_name(self, joint_name):
+        """Generates a joint-specific sphere name."""
+        clean_joint = joint_name.split("|")[-1].replace(":", "_")
+        return "{}_bounding_sphere".format(clean_joint)
+
+    def get_dag_depth(self, obj_name):
+        """Returns hierarchy depth to ensure parent-first topological processing."""
+        long_names = cmds.ls(obj_name, long=True)
+        if long_names:
+            return len(long_names[0].split("|"))
+        return 0
+
+    def create_bounding_spheres(self, *args):
+        if not self.joints:
+            cmds.error(
+                "No joints loaded. Select joints and click 'Load Selected Joints'."
+            )
+            return
+
+        created_count = 0
+        for joint_name in self.joints:
+            if not cmds.objExists(joint_name):
+                continue
+
+            sphere_name = self.get_sphere_name(joint_name)
+
+            if cmds.objExists(sphere_name):
+                cmds.delete(sphere_name)
+
+            sphere_nodes = cmds.polySphere(
+                name=sphere_name, radius=1.0, subdivisionsX=16, subdivisionsY=16
+            )
+            sphere_transform = sphere_nodes[0]
+
+            joint_pos = cmds.xform(
+                joint_name, query=True, worldSpace=True, translation=True
+            )
+            cmds.xform(sphere_transform, worldSpace=True, translation=joint_pos)
+
+            # Wireframe display override
+            shapes = cmds.listRelatives(sphere_transform, shapes=True)
+            if shapes:
+                cmds.setAttr(shapes[0] + ".overrideEnabled", 1)
+                cmds.setAttr(shapes[0] + ".overrideShading", 0)
+
+            # Unlock attributes
+            for attr in [
+                "tx",
+                "ty",
+                "tz",
+                "rx",
+                "ry",
+                "rz",
+                "sx",
+                "sy",
+                "sz",
+                "v",
+            ]:
+                cmds.setAttr("{}.{}".format(sphere_transform, attr), lock=False)
+
+            created_count += 1
+
+        cmds.inViewMessage(
+            amg="Created {} bounding spheres!".format(created_count),
+            pos="topCenter",
+            fade=True,
+        )
+
+    def get_pos(self, name):
+        return cmds.xform(name, query=True, worldSpace=True, translation=True)
+
+    def get_vertices_in_sphere(self, mesh_name, sphere_name):
+        """Finds vertices inside bounding sphere using inverse matrix transformation."""
+        sel_list = om.MSelectionList()
+        sel_list.add(mesh_name)
+        dag_path = sel_list.getDagPath(0)
+        mfn_mesh = om.MFnMesh(dag_path)
+
+        m_sphere_world = om.MMatrix(
+            cmds.xform(sphere_name, query=True, worldSpace=True, matrix=True)
+        )
+        m_sphere_inv = m_sphere_world.inverse()
+
+        points_world = mfn_mesh.getPoints(om.MSpace.kWorld)
+        inside_vtx_names = []
+
+        for i, pt in enumerate(points_world):
+            pt_local = pt * m_sphere_inv
+            dist = om.MVector(pt_local.x, pt_local.y, pt_local.z).length()
+
+            if dist <= 1.0:
+                inside_vtx_names.append("{}.vtx[{}]".format(mesh_name, i))
+
+        return inside_vtx_names
+
+    def btn_calculate(self, *args):
+        mesh_name = cmds.textField(self.txt_mesh, query=True, text=True)
+
+        if not self.joints:
+            cmds.error("No joints loaded.")
+            return
+        if not mesh_name or not cmds.objExists(mesh_name):
+            cmds.error("Specified Mesh does not exist.")
+            return
+
+        self.stored_data.clear()
+        processed_count = 0
+
+        for joint_name in self.joints:
+            if not cmds.objExists(joint_name):
+                continue
+
+            sphere_name = self.get_sphere_name(joint_name)
+            if not cmds.objExists(sphere_name):
+                cmds.warning(
+                    "Sphere for '{}' missing. Skipping.".format(joint_name)
+                )
+                continue
+
+            vtx_inside = self.get_vertices_in_sphere(mesh_name, sphere_name)
+            if not vtx_inside:
+                cmds.warning(
+                    "No vertices inside sphere for '{}'. Skipping.".format(
+                        joint_name
+                    )
+                )
+                continue
+
+            p_vtx_0 = np.array([self.get_pos(v) for v in vtx_inside])
+            p_joint_0 = np.array(self.get_pos(joint_name))
+            p_sphere_0 = np.array(self.get_pos(sphere_name))
+            N = len(vtx_inside)
+
+            c0 = np.mean(p_vtx_0, axis=0)
+
+            distances = np.linalg.norm(p_vtx_0 - p_joint_0, axis=1)
+            weights = np.where(distances < 1e-4, 1e5, 1.0 / (distances**2))
+            weights /= np.sum(weights)
+
+            # Store world matrices
+            m_j_init = cmds.xform(
+                joint_name, query=True, worldSpace=True, matrix=True
+            )
+            m_s_init = cmds.xform(
+                sphere_name, query=True, worldSpace=True, matrix=True
+            )
+
+            # Store channel attributes for 100% exact local restoration
+            init_channels = {
+                "translate": cmds.getAttr(joint_name + ".translate")[0],
+                "rotate": cmds.getAttr(joint_name + ".rotate")[0],
+                "jointOrient": cmds.getAttr(joint_name + ".jointOrient")[0],
+            }
+
+            R_j0 = np.array(
+                [
+                    [m_j_init[0], m_j_init[1], m_j_init[2]],
+                    [m_j_init[4], m_j_init[5], m_j_init[6]],
+                    [m_j_init[8], m_j_init[9], m_j_init[10]],
+                ]
+            )
+            row_lengths_j = np.linalg.norm(R_j0, axis=1, keepdims=True)
+            row_lengths_j = np.where(row_lengths_j < 1e-6, 1.0, row_lengths_j)
+            R_j0_norm = R_j0 / row_lengths_j
+
+            R_s0 = np.array(
+                [
+                    [m_s_init[0], m_s_init[1], m_s_init[2]],
+                    [m_s_init[4], m_s_init[5], m_s_init[6]],
+                    [m_s_init[8], m_s_init[9], m_s_init[10]],
+                ]
+            )
+            row_lengths_s = np.linalg.norm(R_s0, axis=1, keepdims=True)
+            row_lengths_s = np.where(row_lengths_s < 1e-6, 1.0, row_lengths_s)
+            R_s0_norm = R_s0 / row_lengths_s
+
+            self.stored_data[joint_name] = {
+                "vertices": vtx_inside,
+                "sphere": sphere_name,
+                "p_vtx_0": p_vtx_0,
+                "p_joint_0": p_joint_0,
+                "p_sphere_0": p_sphere_0,
+                "m_j_init": m_j_init,
+                "m_s_init": m_s_init,
+                "init_channels": init_channels,
+                "c0": c0,
+                "j0_rel": p_joint_0 - c0,
+                "s0_rel": p_sphere_0 - c0,
+                "R_j0_norm": R_j0_norm,
+                "row_lengths_j": row_lengths_j,
+                "R_s0_norm": R_s0_norm,
+                "row_lengths_s": row_lengths_s,
+                "weights": weights,
+                "N": N,
+            }
+            processed_count += 1
+
+        cmds.text(
+            self.lbl_status,
+            edit=True,
+            label="Status: Stored frames for {}/{} joints.".format(
+                processed_count, len(self.joints)
+            ),
+        )
+        cmds.inViewMessage(
+            amg="Captured frame data for {} joints!".format(processed_count),
+            pos="topCenter",
+            fade=True,
+        )
+
+    def btn_reposition(self, *args):
+        if not self.stored_data:
+            cmds.warning("Please press button 1 to store initial frames first.")
+            return
+
+        # Phase 1: Compute Target World Matrices for ALL loaded joints
+        target_world_data = {}
+        for joint_name, data in self.stored_data.items():
+            if not cmds.objExists(joint_name):
+                continue
+
+            vertices = data["vertices"]
+            sphere_name = data["sphere"]
+            p_vtx_0 = data["p_vtx_0"]
+            c0 = data["c0"]
+            j0_rel = data["j0_rel"]
+            s0_rel = data["s0_rel"]
+            R_j0_norm = data["R_j0_norm"]
+            row_lengths_j = data["row_lengths_j"]
+            R_s0_norm = data["R_s0_norm"]
+            row_lengths_s = data["row_lengths_s"]
+            weights = data["weights"]
+
+            p_vtx_t = np.array([self.get_pos(v) for v in vertices])
+            ct = np.mean(p_vtx_t, axis=0)
+
+            A = p_vtx_0 - c0
+            B = p_vtx_t - ct
+
+            # Kabsch SVD
+            H = np.dot(A.T, B)
+            U, S, Vt = np.linalg.svd(H)
+            R = np.dot(Vt.T, U.T)
+
+            if np.linalg.det(R) < 0:
+                Vt[2, :] *= -1
+                R = np.dot(Vt.T, U.T)
+
+            var_A = np.sum(A**2)
+            scale = np.sum(S) / var_A if var_A > 1e-6 else 1.0
+
+            rigid_j_rel = scale * np.dot(R, j0_rel)
+            rigid_s_rel = scale * np.dot(R, s0_rel)
+
+            A_transformed = scale * np.dot(A, R.T)
+            residuals = B - A_transformed
+            local_deformation_delta = np.sum(
+                residuals * weights[:, np.newaxis], axis=0
+            )
+
+            target_j_pos = ct + rigid_j_rel + local_deformation_delta
+            target_s_pos = ct + rigid_s_rel + local_deformation_delta
+
+            # World Matrix Joint
+            R_jt_norm = np.dot(R_j0_norm, R.T)
+            R_jt_scaled = R_jt_norm * row_lengths_j
+            m44_j = [
+                R_jt_scaled[0, 0], R_jt_scaled[0, 1], R_jt_scaled[0, 2], 0.0,
+                R_jt_scaled[1, 0], R_jt_scaled[1, 1], R_jt_scaled[1, 2], 0.0,
+                R_jt_scaled[2, 0], R_jt_scaled[2, 1], R_jt_scaled[2, 2], 0.0,
+                target_j_pos[0], target_j_pos[1], target_j_pos[2], 1.0,
+            ]
+
+            # World Matrix Sphere
+            R_st_norm = np.dot(R_s0_norm, R.T)
+            R_st_scaled = R_st_norm * row_lengths_s
+            m44_s = [
+                R_st_scaled[0, 0], R_st_scaled[0, 1], R_st_scaled[0, 2], 0.0,
+                R_st_scaled[1, 0], R_st_scaled[1, 1], R_st_scaled[1, 2], 0.0,
+                R_st_scaled[2, 0], R_st_scaled[2, 1], R_st_scaled[2, 2], 0.0,
+                target_s_pos[0], target_s_pos[1], target_s_pos[2], 1.0,
+            ]
+
+            target_world_data[joint_name] = {
+                "W_j_target": om.MMatrix(m44_j),
+                "m44_s": m44_s,
+                "sphere_name": sphere_name,
+            }
+
+        # Phase 2: Sort joints by DAG hierarchy depth (Parents first)
+        sorted_joints = sorted(
+            target_world_data.keys(), key=self.get_dag_depth
+        )
+
+        # Phase 3: Apply transforms top-down, baking orientation into jointOrient
+        cmds.undoInfo(openChunk=True, chunkName="HierarchicalJointOrientRelocate")
+        try:
+            moved_count = 0
+            for joint_name in sorted_joints:
+                t_data = target_world_data[joint_name]
+                W_j_target = t_data["W_j_target"]
+                sphere_name = t_data["sphere_name"]
+
+                # Determine local target matrix relative to current parent world space matrix
+                parents = cmds.listRelatives(
+                    joint_name, parent=True, type="joint"
+                )
+                if parents:
+                    parent_joint = parents[0]
+                    m_parent_world = om.MMatrix(
+                        cmds.xform(
+                            parent_joint,
+                            query=True,
+                            worldSpace=True,
+                            matrix=True,
+                        )
+                    )
+                    L_j_target = W_j_target * m_parent_world.inverse()
+                else:
+                    L_j_target = W_j_target
+
+                # Extract local translation and rotation
+                transform_mat = om.MTransformationMatrix(L_j_target)
+                trans = transform_mat.translation(om.MSpace.kTransform)
+
+                rot_order = cmds.getAttr(joint_name + ".rotateOrder")
+                euler_rot = transform_mat.rotation(asQuaternion=False)
+                euler_rot.reorderIt(rot_order)
+
+                # Set local translation
+                cmds.setAttr(
+                    joint_name + ".translate", trans.x, trans.y, trans.z
+                )
+
+                # Bake rotation directly into jointOrient and zero out rotate
+                cmds.setAttr(
+                    joint_name + ".jointOrient",
+                    np.degrees(euler_rot.x),
+                    np.degrees(euler_rot.y),
+                    np.degrees(euler_rot.z),
+                )
+                cmds.setAttr(joint_name + ".rotate", 0.0, 0.0, 0.0)
+
+                # Update Sphere in world space
+                if cmds.objExists(sphere_name):
+                    cmds.xform(
+                        sphere_name, worldSpace=True, matrix=t_data["m44_s"]
+                    )
+
+                moved_count += 1
+
+            cmds.text(
+                self.lbl_status,
+                edit=True,
+                label="Status: Processed {} joints hierarchy with jointOrient!".format(
+                    moved_count
+                ),
+            )
+            cmds.inViewMessage(
+                amg="Baked position & jointOrient for {} joints!".format(
+                    moved_count
+                ),
+                pos="topCenter",
+                fade=True,
+            )
+        finally:
+            cmds.undoInfo(closeChunk=True)
+
+    def btn_revert(self, *args):
+        """Restores all stored joints and spheres in hierarchy order."""
+        if not self.stored_data:
+            cmds.warning("No stored reference state to revert to.")
+            return
+
+        sorted_joints = sorted(self.stored_data.keys(), key=self.get_dag_depth)
+
+        cmds.undoInfo(openChunk=True, chunkName="BatchRevertHierarchicalJoints")
+        try:
+            reverted_count = 0
+            for joint_name in sorted_joints:
+                data = self.stored_data[joint_name]
+                sphere_name = data["sphere"]
+                init_ch = data["init_channels"]
+                m_s_init = data["m_s_init"]
+
+                if cmds.objExists(joint_name):
+                    cmds.setAttr(
+                        joint_name + ".translate",
+                        init_ch["translate"][0],
+                        init_ch["translate"][1],
+                        init_ch["translate"][2],
+                    )
+                    cmds.setAttr(
+                        joint_name + ".rotate",
+                        init_ch["rotate"][0],
+                        init_ch["rotate"][1],
+                        init_ch["rotate"][2],
+                    )
+                    cmds.setAttr(
+                        joint_name + ".jointOrient",
+                        init_ch["jointOrient"][0],
+                        init_ch["jointOrient"][1],
+                        init_ch["jointOrient"][2],
+                    )
+
+                if cmds.objExists(sphere_name):
+                    cmds.xform(sphere_name, worldSpace=True, matrix=m_s_init)
+
+                reverted_count += 1
+
+            cmds.text(
+                self.lbl_status,
+                edit=True,
+                label="Status: Reverted {} joints & spheres.".format(
+                    reverted_count
+                ),
+            )
+            cmds.inViewMessage(
+                amg="Reverted {} joints and spheres!".format(reverted_count),
+                pos="topCenter",
+                fade=True,
+            )
+        finally:
+            cmds.undoInfo(closeChunk=True)
+
+    def delete_loaded_spheres(self, *args):
+        if not self.joints:
+            cmds.warning("No joints loaded.")
+            return
+
+        deleted_count = 0
+        for joint_name in self.joints:
+            sphere_name = self.get_sphere_name(joint_name)
+            if cmds.objExists(sphere_name):
+                cmds.delete(sphere_name)
+                deleted_count += 1
+
+        cmds.inViewMessage(
+            amg="Deleted {} spheres for loaded joints!".format(deleted_count),
+            pos="topCenter",
+            fade=True,
+        )
+
+    def delete_all_spheres(self, *args):
+        spheres = cmds.ls("*_bounding_sphere", transforms=True)
+        if spheres:
+            cmds.delete(spheres)
+            cmds.inViewMessage(
+                amg="Deleted {} bounding spheres from scene!".format(
+                    len(spheres)
+                ),
+                pos="topCenter",
+                fade=True,
+            )
+        else:
+            cmds.warning("No bounding spheres found in scene.")
+
+
+# Run UI
+HierarchicalJointSphereKabschUI()
